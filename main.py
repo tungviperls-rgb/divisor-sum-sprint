@@ -1,360 +1,377 @@
 #!/usr/bin/env python3
-"""Divisor Sum Sprint v3: sigma(X) for X < 2^62, optimised for CPU time.
+"""Divisor-sum solver for batches of integers below 2**62.
 
-Changes from v2 (all measured, see README):
-  * Packed Pollard-Brent now packs SIX composites per CRT modulus
-    (v2: four) with gcd batches of 128; on hard semiprimes the extra
-    packing amortises the Python loop better than the larger modulus
-    costs, and the modulus shrinks as components split.
-  * Pollard p-1 stage retuned: B = 3000 (v2: 5000) triggered when the
-    Brent phase reaches r = 2048, i.e. after ~4096 rho steps, so
-    unbalanced semiprimes with a small factor split by rho first and
-    never pay for the exponentiation, while balanced survivors still
-    get the ~15% p-1 hit rate at lower pow() cost.
-  * Perfect cubes are tested before Miller-Rabin (a float cube root
-    costs ~0.2 us, one MR base ~10 us), and the MR base tiers use the
-    5-base set below 2152302898747.
-  * The small-prime sieve is built lazily, only if some input actually
-    has a factor below 1000; the primorial and the p-1 exponent are
-    hex literals converted with int(..., 16) (C speed), so prime-only
-    and hard-semiprime runs skip sieve construction entirely.
-  * Duplicate pending composites (shared cofactors) are split once.
-  * Sigma uses p + 1 for exponent 1 (the common case).
-
-Pipeline otherwise as v2: primorial-gcd stripping of factors < 1000,
-perfect squares/cubes, deterministic Miller-Rabin, packed
-Pollard-Brent (advance r steps, then check r steps against the phase
-snapshot, so an interval [r, 2r] of step differences is tested),
-packed Pollard p-1 for survivors.
-Reads /input/<id>.in and writes /output/<id>.out when present (the
-make.fun harness), otherwise stdin/stdout.
+Pipeline: strip small prime factors with primorial gcd chunks, settle
+primes with a deterministic Miller-Rabin test for 64-bit inputs, peel off
+perfect powers, try staged Pollard p-1 on the largest remaining composite
+components (the exponentiations run in C through built-in pow), and split
+whatever is left with Pollard-Brent runs that advance several moduli at
+once through their product (CRT packing), so one Python loop iteration
+does the work of a whole group.
 """
+
 import os
 import sys
 from math import gcd, isqrt, prod
 
-# Product of the primes below 1000, and lcm(1..3000) (the Pollard p-1
-# stage-1 exponent), as hex for fast C conversion at import.
-_PRIMORIAL = int(
-    "be0f0c31d0243c3e18b15e7eb8fd4a97f3ae4a5a61753efe596658ed204dbc89152c"
-    "ce4f6d45ff31e75e47af0d9ee0769cc2359ed51b3d07670fa3841bfb1ab25c81a322"
-    "86bc76a00d1099cda6579441ac501c02fc26f0af5f8cc3be08a0bf94463ca1907448"
-    "cce8674a9e295c0ae0e69e87c82733ac3152cbb92ef1bcbd031323b19855bf71377f"
-    "659746fb77fab5061f6f26bf8cac3eb81bfac313af73f48414820594f2bbfa1772e"
-    "d42696", 16
-)
-_PM1_EXP = int(
-    "32b74b50b58e58aa3dc94360366cb7907db8851a75566aaaf3c80507e6f0a8ca35f"
-    "0be21703da7b2ce0753a3635d50e9e3b8b8101f407f3778c51db6a852ae8ffabb00"
-    "b8df51e3d635b29236d83da54b6d874fd886a83cd16593ea46d3a1ede815b9d1e378"
-    "bcba478c4e96e315dac3252c9cd474a58f0c007f620c9269aaccee71661f3445659"
-    "0987bd21894d05406fffec3768c03c47543df7a0f2d8b99016c391aaa2d02f2c6bd3"
-    "17bf207eb84314dcecf4beabaa06a2968d143bc091731cfb678f87554d9cc601da5d"
-    "44ef13a9e0c97469340067cab775ee93dc8cab14d8eaa36f2dc900b92f0ef021944"
-    "ead145c363fcdc757c0f0dcadce0771c533b39529b584b9ea3d15a8724e724e75fac"
-    "304b12474479db1f3ef296a4865653f17f439f09476b0518beadfd46d3d0f012dd0"
-    "845299c00e1ecdfbe0d5a1af2ab39fe6420fe1d9e56e7485473726a93e964205c558"
-    "a13637b693d914223b844bc75f4fa91bb41fcd796e8d973b417ab986b5a212c9be33"
-    "c49233888dc12184fdc70d91b3f23a9bd9e836fc2a1cd414245ad08500745910807a"
-    "c62afdda844da8d69c06a4f8192e9bc128f02a17b01b2e37e043620467f7ee03dfab"
-    "04720c8e83209ec83dfcd2a877d3476bdaf70d83056c29311cd596f522085967dffb"
-    "95ee63b6b6243088a446e732d80ae685e0033ed61cf44e7e86895b27b198b1512836"
-    "6b37879732658633f9a7921bc655974430c8c616f05489fbb0146d846e2a9c4c6800", 16
-)
-_PRIMES = None  # built lazily, only if a small factor is present
+# --------------------------------------------------------------------------
+# Small primes, built once at start-up with a bytearray sieve.
+# --------------------------------------------------------------------------
+
+def _sieve(limit):
+    flags = bytearray(b"\x01") * (limit + 1)
+    flags[0:2] = b"\x00\x00"
+    for cand in range(2, isqrt(limit) + 1):
+        if flags[cand]:
+            start = cand * cand
+            flags[start::cand] = b"\x00" * ((limit - start) // cand + 1)
+    return [value for value in range(limit + 1) if flags[value]]
 
 
-def _small_primes():
-    global _PRIMES
-    if _PRIMES is None:
-        limit = 1000
-        bs = bytearray(b"\x01") * limit
-        bs[0:2] = b"\x00\x00"
-        for i in range(2, 32):
-            if bs[i]:
-                bs[i * i:limit:i] = b"\x00" * ((limit - 1 - i * i) // i + 1)
-        _PRIMES = tuple(i for i in range(limit) if bs[i])
-    return _PRIMES
+PRIMES = _sieve(10000)
+_SMALL = [p for p in PRIMES if p <= 2000]
+
+# Primorial chunks over the primes up to 2000: sixteen primes per chunk
+# keeps each gcd cheap while making it easy to name the factors a chunk
+# turns up.
+STRIP_CHUNKS = []
+for _begin in range(0, len(_SMALL), 16):
+    _group = tuple(_SMALL[_begin:_begin + 16])
+    STRIP_CHUNKS.append((prod(_group), _group))
+
+# Deterministic Miller-Rabin bases for every integer below 2**64.
+MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+# Pollard p-1 stage bounds; components at least this many bits are worth
+# an exponentiation attempt before resorting to rho.
+P1_BOUNDS = (2000, 6000, 10000)
+P1_MIN_BITS = 52
+GROUP_SIZE = 4
+RHO_BATCH = 128
 
 
 def is_prime(n):
-    """Deterministic Miller-Rabin; caller guarantees gcd(n, primorial)=1
-    and n > 1 (so n is odd and not divisible by any prime < 1000)."""
-    if n < 3215031751:
-        bases = (2, 3, 5, 7)
-    elif n < 2152302898747:
-        bases = (2, 3, 5, 7, 11)
-    elif n < 341550071728321:
-        bases = (2, 3, 5, 7, 11, 13, 17)
-    else:
-        bases = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
-    d = n - 1
-    s = (d & -d).bit_length() - 1
-    d >>= s
-    nm1 = n - 1
-    for a in bases:
-        a %= n
-        if a == 0:
+    """Deterministic primality for n < 2**64 (n odd, no tiny factors)."""
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    odd_part = n - 1
+    twos = (odd_part & -odd_part).bit_length() - 1
+    odd_part >>= twos
+    for base in MR_BASES:
+        base %= n
+        if base == 0:
             continue
-        x = pow(a, d, n)
-        if x == 1 or x == nm1:
+        value = pow(base, odd_part, n)
+        if value == 1 or value == n - 1:
             continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == nm1:
+        for _ in range(twos - 1):
+            value = value * value % n
+            if value == n - 1:
                 break
         else:
             return False
     return True
 
 
-def _backtrack(n, x, ys, steps):
-    """Redo one batch step by step; return a proper factor or None."""
-    y = ys
-    for _ in range(steps):
-        y = y * y % n + 1
-        d = gcd(x - y, n)
-        if 1 < d < n:
-            return d
-        if d == n:
-            return None
+def strip_small_factors(n, exponents):
+    """Remove every prime factor <= 2000 from n, recording exponents."""
+    rest = n
+    for chunk_product, chunk_primes in STRIP_CHUNKS:
+        if rest == 1:
+            break
+        shared = gcd(rest, chunk_product)
+        if shared == 1:
+            continue
+        for prime in chunk_primes:
+            if shared == 1:
+                break
+            if prime * prime > shared:
+                prime = shared  # the leftover shared part is itself prime
+            elif shared % prime:
+                continue
+            count = 0
+            while rest % prime == 0:
+                rest //= prime
+                count += 1
+            exponents[prime] = count
+            while shared % prime == 0:
+                shared //= prime
+    return rest
+
+
+def perfect_power(n):
+    """Return (root, exponent) if n is a cube or fifth power, else None.
+
+    Squares are handled by the caller with isqrt; higher prime exponents
+    cannot occur once small factors are stripped, because the root would
+    be at most 2000 and its prime factors would already be gone.
+    """
+    for exponent in (3, 5):
+        root = round(n ** (1.0 / exponent))
+        while (root + 1) ** exponent <= n:
+            root += 1
+        while root ** exponent > n:
+            root -= 1
+        if root > 1 and root ** exponent == n:
+            return root, exponent
     return None
 
 
-def _split_one(n, c):
-    """Pollard-Brent for a single composite n, trying c, c+1, ..."""
-    if n % 2 == 0:
-        return 2
-    while True:
-        y = 2
-        r = 1
-        failed = False
-        while not failed:
-            x = y
-            for _ in range(r):
-                y = (y * y + c) % n
-            k = 0
-            q = 1
-            while k < r:
-                ys = y
-                lim = 128 if r - k > 128 else r - k
-                for _ in range(lim):
-                    y = (y * y + c) % n
-                    q = q * (x - y) % n
-                k += lim
-                g = gcd(q, n)
-                if g > 1:
-                    if g < n:
-                        return g
-                    d = _backtrack(n, x, ys, lim) if c == 1 else None
-                    if d is not None:
-                        return d
-                    failed = True
-                    break
-            r <<= 1
-            if r > 1 << 20:
-                failed = True
-        c += 1
+_RATIOS = None
 
 
-def _packed_chunk(chunk, result):
-    """Split every (pos, n) in chunk; store one proper factor per pos."""
-    ns = chunk
-    modulus = prod(n for _, n in ns)
-    y = 2
-    r = 1
-    pm1_done = False
-    while ns:
-        if r == 2048 and not pm1_done:
-            pm1_done = True
-            a = pow(2, _PM1_EXP, modulus) - 1
-            keep = []
-            for pos, n in ns:
-                gn = gcd(a, n)
-                if 1 < gn < n:
-                    result[pos] = gn
-                elif gn == n:
-                    g3 = gcd(pow(3, _PM1_EXP, n) - 1, n)
-                    if 1 < g3 < n:
-                        result[pos] = g3
-                    else:
-                        keep.append((pos, n))
+def _stage_ratios():
+    """Exponent ratios between successive lcm(1..bound) stage exponents.
+
+    Computed once and cached: split components re-enter the p-1 round in
+    later passes, and rebuilding the stage exponents each time would cost
+    a few milliseconds of big-integer work per pass.
+    """
+    global _RATIOS
+    if _RATIOS is not None:
+        return _RATIOS
+    ratios = []
+    previous = 1
+    for bound in P1_BOUNDS:
+        stage = 1
+        for prime in PRIMES:
+            if prime > bound:
+                break
+            power = prime
+            while power * prime <= bound:
+                power *= prime
+            stage *= power
+        ratios.append(stage // previous)
+        previous = stage
+    _RATIOS = ratios
+    return ratios
+
+
+def p_minus_one_round(members):
+    """Staged Pollard p-1 over packed groups.
+
+    members: list of component tuples (owner, value, scale, tries).
+    Returns (splits, unsolved) where splits maps a member position to a
+    proper factor.  The running base 2**lcm(1..bound) mod value is carried
+    between stages and recombined across each group with CRT, so every
+    stage is a single built-in pow per group of four.
+    """
+    ratios = _stage_ratios()
+    # Each entry: [position, value, current base]
+    alive = [[pos, member[1], 2] for pos, member in enumerate(members)]
+    splits = {}
+    unsolved = []
+    for ratio in ratios:
+        if not alive:
+            break
+        alive.sort(key=lambda entry: entry[1], reverse=True)
+        carried = []
+        for begin in range(0, len(alive), GROUP_SIZE):
+            group = alive[begin:begin + GROUP_SIZE]
+            combined = group[0][2] % group[0][1]
+            modulus = group[0][1]
+            for _, value, base in group[1:]:
+                step = ((base - combined) * pow(modulus, -1, value)) % value
+                combined += modulus * step
+                modulus *= value
+            raised = pow(combined, ratio, modulus)
+            for pos, value, _ in group:
+                new_base = raised % value
+                factor = gcd(new_base - 1, value)
+                if factor == 1:
+                    carried.append([pos, value, new_base])
+                elif factor == value:
+                    unsolved.append(pos)  # both sides smooth; rho decides
                 else:
-                    keep.append((pos, n))
-            if len(keep) < len(ns):
-                ns = keep
-                if not ns:
-                    return
-                modulus = prod(n for _, n in ns)
-                y %= modulus
-        x = y
-        for _ in range(r):
-            y = y * y % modulus + 1
-        k = 0
-        q = 1
-        while k < r and ns:
-            ys = y
-            lim = 128 if r - k > 128 else r - k
-            for _ in range(lim):
-                y = y * y % modulus + 1
-                q = q * (x - y) % modulus
-            k += lim
-            if gcd(q, modulus) > 1:
-                keep = []
-                for pos, n in ns:
-                    gn = gcd(q, n)
-                    if gn == 1:
-                        keep.append((pos, n))
-                    elif gn == n:
-                        d = _backtrack(n, x % n, ys % n, lim)
-                        result[pos] = d if d is not None else _split_one(n, 2)
-                    else:
-                        result[pos] = gn
-                ns = keep
-                q = 1
-                if not ns:
-                    return
-                modulus = prod(n for _, n in ns)
-                y %= modulus
-                x %= modulus
-        r <<= 1
-        if r > 1 << 19:
-            for pos, n in ns:
-                result[pos] = _split_one(n, 2)
-            return
+                    splits[pos] = factor
+        alive = carried
+    unsolved.extend(entry[0] for entry in alive)
+    return splits, unsolved
 
 
-def _packed_split(values):
-    result = [None] * len(values)
-    for start in range(0, len(values), 6):
-        chunk = [(i, values[i]) for i in range(start, min(start + 6, len(values)))]
-        _packed_chunk(chunk, result)
-    return result
+def _backtrack(start, anchor, modulus, width, curve):
+    """Replay one batch modulo a single component to isolate its factor."""
+    point = start % modulus
+    fixed = anchor % modulus
+    for _ in range(width):
+        point = (point * point + curve) % modulus
+        factor = gcd(fixed - point, modulus)
+        if factor > 1:
+            return factor if factor < modulus else None
+    return None
 
 
-def solve(xs):
-    """Return [sigma(x) for x in xs]; xs are distinct ints >= 2."""
-    all_factors = [dict() for _ in xs]
-    pending = []  # (value, multiplicity, index) composites to split
+def packed_brent(values, variant):
+    """Pollard-Brent on several moduli simultaneously via their product.
 
-    def classify(v, mult, idx):
-        while v > 1:
-            s = isqrt(v)
-            if s * s == v:
-                v = s
-                mult *= 2
+    The polynomial sequence modulo the product projects onto the sequence
+    modulo each component, so collisions modulo any hidden prime factor
+    surface in the batch gcd.  When a component splits it is removed and
+    the run continues for the rest with the projected state, preserving
+    the progress already made.  Returns a list of proper factors or None
+    per input value.
+    """
+    answers = [None] * len(values)
+    alive = list(range(len(values)))
+    modulus = prod(values)
+    curve = 1 + variant
+    point = (2 + variant) % modulus
+    span = 1
+    while alive and span <= 1 << 19:
+        anchor = point
+        left = span
+        while left >= 4:
+            point = (point * point + curve) % modulus
+            point = (point * point + curve) % modulus
+            point = (point * point + curve) % modulus
+            point = (point * point + curve) % modulus
+            left -= 4
+        while left:
+            point = (point * point + curve) % modulus
+            left -= 1
+        offset = 0
+        while offset < span and alive:
+            width = RHO_BATCH if span - offset > RHO_BATCH else span - offset
+            offset += width
+            batch_start = point
+            acc = 1
+            left = width
+            while left >= 4:
+                point = (point * point + curve) % modulus
+                acc = acc * (anchor - point) % modulus
+                point = (point * point + curve) % modulus
+                acc = acc * (anchor - point) % modulus
+                point = (point * point + curve) % modulus
+                acc = acc * (anchor - point) % modulus
+                point = (point * point + curve) % modulus
+                acc = acc * (anchor - point) % modulus
+                left -= 4
+            while left:
+                point = (point * point + curve) % modulus
+                acc = acc * (anchor - point) % modulus
+                left -= 1
+            common = gcd(acc, modulus)
+            if common == 1:
                 continue
-            # Cubes are 0, 1 or 8 mod 9; skip the float cube root
-            # for the other residues (most values).
-            if v % 9 in (0, 1, 8):
-                t = round(v ** (1.0 / 3.0))
-                if t > 1 and t * t * t == v:
-                    v = t
-                    mult *= 3
+            survivors = []
+            for pos in alive:
+                value = values[pos]
+                if gcd(common, value) == 1:
+                    survivors.append(pos)
                     continue
-                if t > 2 and (t - 1) * (t - 1) * (t - 1) == v:
-                    v = t - 1
-                    mult *= 3
-                    continue
-                if (t + 1) * (t + 1) * (t + 1) == v:
-                    v = t + 1
-                    mult *= 3
-                    continue
-            if is_prime(v):
-                f = all_factors[idx]
-                f[v] = f.get(v, 0) + mult
-                return
-            pending.append((v, mult, idx))
-            return
+                factor = _backtrack(batch_start, anchor, value, width, curve)
+                if factor is not None:
+                    answers[pos] = factor
+                # A full-modulus collision drops the component from this
+                # run; the caller retries it with a different curve.
+            alive = survivors
+            if alive:
+                modulus = prod(values[pos] for pos in alive)
+                anchor %= modulus
+                point %= modulus
+        span *= 2
+    return answers
 
-    for idx, x in enumerate(xs):
-        n = x
-        g = gcd(n, _PRIMORIAL)
-        if g > 1:
-            factors = all_factors[idx]
-            for p in _small_primes():
-                if g == 1:
-                    break
-                if p * p > g:
-                    # Remaining g is prime.
-                    e = 0
-                    while n % g == 0:
-                        n //= g
-                        e += 1
-                    factors[g] = e
-                    g = 1
-                    break
-                if g % p == 0:
-                    e = 0
-                    while n % p == 0:
-                        n //= p
-                        e += 1
-                    while g % p == 0:
-                        g //= p
-                    factors[p] = e
-        classify(n, 1, idx)
+
+def solve(values):
+    """Return the divisor sum of each value in the list."""
+    exponents = [dict() for _ in values]
+    # Pending components: (owner index, value, exponent scale, rho tries)
+    pending = []
+    for owner, value in enumerate(values):
+        rest = strip_small_factors(value, exponents[owner])
+        if rest > 1:
+            pending.append((owner, rest, 1, 0))
 
     while pending:
-        batch = pending
+        hard = []
+        # Entries appended to pending during this pass are classified in
+        # the same pass; they are strictly smaller than their parent, so
+        # the pass always terminates.
+        for owner, value, scale, tries in pending:
+            root = isqrt(value)
+            if root * root == value:
+                pending.append((owner, root, scale * 2, tries))
+                continue
+            if is_prime(value):
+                book = exponents[owner]
+                book[value] = book.get(value, 0) + scale
+                continue
+            power = perfect_power(value)
+            if power is not None:
+                base, exponent = power
+                pending.append((owner, base, scale * exponent, tries))
+                continue
+            hard.append((owner, value, scale, tries))
         pending = []
-        # Split each distinct composite once, however many inputs or
-        # cofactors share it.
-        entries = {}
-        for v, mult, idx in batch:
-            entries.setdefault(v, []).append((mult, idx))
-        values = sorted(entries, reverse=True)
-        splits = _packed_split(values)
-        for v, d in zip(values, splits):
-            other = v // d
-            for mult, idx in entries[v]:
-                classify(d, mult, idx)
-                classify(other, mult, idx)
+        if not hard:
+            break
 
-    out = []
-    for factors in all_factors:
-        result = 1
-        for p, e in factors.items():
-            if e == 1:
-                result *= p + 1
-            else:
-                result *= (pow(p, e + 1) - 1) // (p - 1)
-        out.append(result)
-    return out
+        large = [member for member in hard if member[1].bit_length() >= P1_MIN_BITS]
+        small = [member for member in hard if member[1].bit_length() < P1_MIN_BITS]
+        rho_queue = list(small)
+        if large:
+            splits, unsolved = p_minus_one_round(large)
+            for pos, factor in splits.items():
+                owner, value, scale, tries = large[pos]
+                pending.append((owner, factor, scale, tries))
+                pending.append((owner, value // factor, scale, tries))
+            rho_queue.extend(large[pos] for pos in unsolved)
+
+        rho_queue.sort(key=lambda member: member[1], reverse=True)
+        for begin in range(0, len(rho_queue), GROUP_SIZE):
+            group = rho_queue[begin:begin + GROUP_SIZE]
+            variant = max(member[3] for member in group)
+            factors = packed_brent([member[1] for member in group], variant)
+            for member, factor in zip(group, factors):
+                owner, value, scale, tries = member
+                if factor is None:
+                    pending.append((owner, value, scale, tries + 1))
+                else:
+                    pending.append((owner, factor, scale, tries))
+                    pending.append((owner, value // factor, scale, tries))
+
+    return [
+        prod((prime ** (count + 1) - 1) // (prime - 1)
+             for prime, count in book.items())
+        for book in exponents
+    ]
+
+
+def parse_values(text):
+    numbers = [int(token) for token in text.split()]
+    if not numbers:
+        return []
+    count = numbers[0]
+    if 0 <= count <= len(numbers) - 1:
+        return numbers[1:1 + count]
+    return numbers[1:] if len(numbers) > 1 else numbers
 
 
 def main():
-    in_path = None
-    try:
-        for name in os.listdir("/input"):
-            if name.endswith(".in"):
-                in_path = "/input/" + name
-                break
-    except OSError:
-        pass
-    if in_path is not None:
-        with open(in_path, "rb") as fh:
-            data = fh.read()
-    else:
-        data = sys.stdin.buffer.read()
-    nums = list(map(int, data.split()))
-    if not nums:
-        return
-    xs = nums[1:1 + nums[0]]
-    cache = {}
-    uniq = []
-    for x in xs:
-        if x not in cache:
-            cache[x] = None
-            uniq.append(x)
-    for x, v in zip(uniq, solve(uniq)):
-        cache[x] = v
-    text = "\n".join(str(cache[x]) for x in xs) + "\n"
-    if in_path is not None:
-        out_path = "/output/" + os.path.basename(in_path)[:-3] + ".out"
-        with open(out_path, "w") as fh:
-            fh.write(text)
-    else:
-        sys.stdout.write(text)
+    input_dir = "/input"
+    if os.path.isdir(input_dir):
+        names = sorted(name for name in os.listdir(input_dir)
+                       if name.endswith(".in"))
+        if names:
+            os.makedirs("/output", exist_ok=True)
+            for name in names:
+                with open(os.path.join(input_dir, name)) as handle:
+                    values = parse_values(handle.read())
+                answers = solve(values)
+                out_path = os.path.join("/output", name[:-3] + ".out")
+                with open(out_path, "w") as handle:
+                    handle.write("\n".join(map(str, answers)))
+                    if answers:
+                        handle.write("\n")
+            return
+    values = parse_values(sys.stdin.read())
+    answers = solve(values)
+    sys.stdout.write("\n".join(map(str, answers)))
+    if answers:
+        sys.stdout.write("\n")
 
 
 if __name__ == "__main__":
