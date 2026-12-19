@@ -31,7 +31,7 @@ python3 main.py < input.txt
    through p−1 stages at bounds 2000, 6000 and 10000
    (exponent lcm(1..bound)). The running base is carried between stages
    and recombined across groups of four components with CRT, so each
-   stage is a single built-in `pow` per group — the heavy arithmetic runs in
+   stage is one built-in `pow` per group — the heavy arithmetic runs in
    C. Staging also separates the case where both prime factors are
    smooth at the final bound. On random 31-bit prime factors this stage
    alone splits roughly a third of hard semiprimes.
